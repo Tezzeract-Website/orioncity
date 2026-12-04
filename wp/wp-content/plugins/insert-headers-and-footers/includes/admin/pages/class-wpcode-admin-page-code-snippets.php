@@ -111,11 +111,26 @@ class WPCode_Admin_Page_Code_Snippets extends WPCode_Admin_Page {
 			return;
 		}
 
-		// Only operate on wpcode snippets the current user is allowed to edit.
-		$ids = array_filter(
+		/**
+		 * Filter to refuse a bulk action before it runs. Return a non-empty message to refuse the whole batch.
+		 *
+		 * @param string $refusal The refusal message, empty to allow.
+		 * @param int[]  $ids     The selected snippet ids.
+		 * @param string $action  The bulk action.
+		 */
+		$refusal = apply_filters( 'wpcode_snippets_bulk_action_refusal', '', $ids, $action );
+		if ( '' !== $refusal ) {
+			$this->set_error_message( $refusal );
+
+			return;
+		}
+
+		// Only operate on this list's snippets (network snippets in Network Admin) that the user can edit.
+		$post_type = wpcode_get_post_type();
+		$ids       = array_filter(
 			$ids,
-			function ( $id ) {
-				return 'wpcode' === get_post_type( $id ) && current_user_can( 'edit_post', $id );
+			function ( $id ) use ( $post_type ) {
+				return $post_type === get_post_type( $id ) && current_user_can( 'edit_post', $id );
 			}
 		);
 		if ( empty( $ids ) ) {
@@ -177,10 +192,15 @@ class WPCode_Admin_Page_Code_Snippets extends WPCode_Admin_Page {
 			}
 		}
 
-		wpcode()->cache->cache_all_loaded_snippets();
+		// Rebuild the cache this list's snippets load from: the network cache in Network Admin. An empty snippet of
+		// the list's class picks the right cache, so the Multisite addon needs no change.
+		wpcode_get_snippet( array() )->rebuild_cache();
 
-		// Clear used library snippets.
-		delete_transient( 'wpcode_used_library_snippets' );
+		// Clear the used snippets of this admin's Library and My Library: the network ones in Network Admin.
+		wpcode()->library->clear_used_snippets();
+		if ( isset( wpcode()->my_library ) ) {
+			wpcode()->my_library->clear_used_snippets();
+		}
 
 		wp_safe_redirect(
 			add_query_arg(
