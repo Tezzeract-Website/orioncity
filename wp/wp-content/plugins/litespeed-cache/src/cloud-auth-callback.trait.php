@@ -165,6 +165,45 @@ trait Cloud_Auth_Callback {
 	}
 
 	/**
+	 * Whether this request carries a valid WPAPI signature of QUIC.cloud's FPO page fetch: header `X-QC-FPO-Sig: <ts>:<key_id>:<signature_b64>` (key id may be empty: the whole WPAPI ring).
+	 *
+	 * Signs `fpo\n<site pk_b64>\n<ts>` like the WPAPI echo, and like it claims no nonce: a replay only gets one more uncached ordinary render (FPO::is_qc_fetch()).
+	 *
+	 * @since 7.9.5
+	 * @return bool
+	 */
+	public function verify_fpo_fetch() {
+		$site_pk = isset( $this->_summary['pk_b64'] ) && is_string( $this->_summary['pk_b64'] ) ? $this->_summary['pk_b64'] : '';
+		$header  = isset( $_SERVER['HTTP_X_QC_FPO_SIG'] ) ? sanitize_text_field( wp_unslash( $_SERVER['HTTP_X_QC_FPO_SIG'] ) ) : ''; // phpcs:ignore WordPress.Security.ValidatedSanitizedInput.InputNotSanitized
+		$parts   = explode( ':', $header );
+
+		list( $ts, $key_id, $sig ) = 3 === count( $parts ) ? $parts : [ '', '', '' ];
+
+		if (
+			'' === $site_pk ||
+			! preg_match( '/^\d{10}$/D', $ts ) ||
+			'' === $sig ||
+			( '' !== $key_id && ! preg_match( '/^[a-z0-9-]{1,64}$/D', $key_id ) )
+		) {
+			self::debug( 'FPO fetch not trusted: missing or invalid signature data' );
+			return false;
+		}
+
+		$diff = time() - (int) $ts;
+		if ( abs( $diff ) > self::SIGN_MAX_AGE ) {
+			self::debug( 'FPO fetch not trusted: signature expired [diff] ' . $diff );
+			return false;
+		}
+
+		if ( ! $this->_validate_signature( $sig, self::SIGN_DOMAIN_FPO . "\n" . $site_pk . "\n" . $ts, true, $key_id ) ) {
+			self::debug( 'FPO fetch not trusted: invalid signature' );
+			return false;
+		}
+
+		return true;
+	}
+
+	/**
 	 * Validate cloud data
 	 *
 	 * @since 7.0
@@ -234,26 +273,32 @@ trait Cloud_Auth_Callback {
 		$option_name = $prefix . hash( 'sha256', $this->_summary['pk_b64'] . "\n" . $nonce );
 		$now         = time();
 		$expires_at  = (int) $qc_ts + self::SIGN_MAX_AGE + 1;
+		$claim_value = $expires_at . ':' . Str::rrand( 32 );
 
-		$cleanup = "DELETE FROM `$wpdb->options` WHERE option_name LIKE %s AND CAST( option_value AS UNSIGNED ) < %d";
+		$cleanup = "DELETE FROM `$wpdb->options` WHERE option_name LIKE %s AND CAST( SUBSTRING_INDEX( option_value, ':', 1 ) AS UNSIGNED ) < %d";
 		// phpcs:ignore WordPress.DB.DirectDatabaseQuery, WordPress.DB.PreparedSQL.NotPrepared
 		$cleaned = $wpdb->query( $wpdb->prepare( $cleanup, [ $wpdb->esc_like( $prefix ) . '%', $now ] ) );
 		if ( false === $cleaned ) {
 			return $this->_callback_error( self::CALLBACK_ERR_STORAGE, 'Failed to clean the callback replay cache: ' . (string) $wpdb->last_error, true, 503 );
 		}
 
-		$q = "INSERT INTO `$wpdb->options` ( option_name, option_value, autoload ) VALUES ( %s, %d, 'no' )
-			ON DUPLICATE KEY UPDATE option_value = IF( CAST( option_value AS UNSIGNED ) < %d, VALUES( option_value ), option_value )";
+		$q = "INSERT INTO `$wpdb->options` ( option_name, option_value, autoload ) VALUES ( %s, %s, 'no' )
+			ON DUPLICATE KEY UPDATE option_value = IF( CAST( SUBSTRING_INDEX( option_value, ':', 1 ) AS UNSIGNED ) < %d, VALUES( option_value ), option_value )";
 		// phpcs:ignore WordPress.DB.DirectDatabaseQuery, WordPress.DB.PreparedSQL.NotPrepared
-		$claimed = $wpdb->query( $wpdb->prepare( $q, [ $option_name, $expires_at, $now ] ) );
+		$claimed = $wpdb->query( $wpdb->prepare( $q, [ $option_name, $claim_value, $now ] ) );
 		if ( false === $claimed ) {
 			return $this->_callback_error( self::CALLBACK_ERR_STORAGE, 'Failed to write the callback replay cache: ' . (string) $wpdb->last_error, true, 503 );
 		}
-		if ( 0 === $claimed ) {
+		// phpcs:ignore WordPress.DB.DirectDatabaseQuery, WordPress.DB.PreparedSQL.NotPrepared
+		$stored_claim = $wpdb->get_var( $wpdb->prepare( "SELECT option_value FROM `$wpdb->options` WHERE option_name = %s", $option_name ) );
+		if ( null === $stored_claim && ! empty( $wpdb->last_error ) ) {
+			return $this->_callback_error( self::CALLBACK_ERR_STORAGE, 'Failed to confirm the callback replay claim: ' . (string) $wpdb->last_error, true, 503 );
+		}
+		if ( ! is_string( $stored_claim ) || ! hash_equals( $claim_value, $stored_claim ) ) {
 			return $this->_callback_error( self::CALLBACK_ERR_REPLAY, 'Replayed callback signature.' );
 		}
 
-		$count_q = "SELECT COUNT(*) FROM `$wpdb->options` WHERE option_name LIKE %s AND CAST( option_value AS UNSIGNED ) >= %d";
+		$count_q = "SELECT COUNT(*) FROM `$wpdb->options` WHERE option_name LIKE %s AND CAST( SUBSTRING_INDEX( option_value, ':', 1 ) AS UNSIGNED ) >= %d";
 		// phpcs:ignore WordPress.DB.DirectDatabaseQuery, WordPress.DB.PreparedSQL.NotPrepared
 		$count = $wpdb->get_var( $wpdb->prepare( $count_q, [ $wpdb->esc_like( $prefix ) . '%', $now ] ) );
 		if ( null === $count && ! empty( $wpdb->last_error ) ) {
@@ -261,9 +306,9 @@ trait Cloud_Auth_Callback {
 		}
 		$count = (int) $count;
 		if ( $count > self::SIGN_NONCE_MAX ) {
-			$delete_q = "DELETE FROM `$wpdb->options` WHERE option_name = %s AND option_value = %d";
+			$delete_q = "DELETE FROM `$wpdb->options` WHERE option_name = %s AND option_value = %s";
 			// phpcs:ignore WordPress.DB.DirectDatabaseQuery, WordPress.DB.PreparedSQL.NotPrepared
-			$deleted = $wpdb->query( $wpdb->prepare( $delete_q, [ $option_name, $expires_at ] ) );
+			$deleted = $wpdb->query( $wpdb->prepare( $delete_q, [ $option_name, $claim_value ] ) );
 			if ( false === $deleted ) {
 				return $this->_callback_error( self::CALLBACK_ERR_STORAGE, 'Failed to roll back an over-capacity callback nonce: ' . (string) $wpdb->last_error, true, 503 );
 			}
@@ -387,7 +432,7 @@ trait Cloud_Auth_Callback {
 			return $this->_callback_error( self::CALLBACK_ERR_ACTION, 'Callback action does not match its route.' );
 		}
 
-		$request_key = spl_object_hash( $request ) . ':' . hash( 'sha256', $action );
+		$request_key = spl_object_id( $request ) . ':' . hash( 'sha256', $action );
 		$fingerprint = hash( 'sha256', $body ) . hash( 'sha256', $content_type ) . hash( 'sha256', $content_encoding ) . hash( 'sha256', $signature_b64 );
 		if (
 			isset( $this->_validated_callback_requests[ $request_key ] ) &&
@@ -601,6 +646,7 @@ trait Cloud_Auth_Callback {
 			[
 				'qc_activated' => '',
 				'partner'      => '',
+				'main_domain'  => '',
 			],
 			true
 		);

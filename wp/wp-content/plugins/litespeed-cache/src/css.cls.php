@@ -111,11 +111,11 @@ class CSS extends Cloud_Queue_Svc {
 	/**
 	 * Legacy alias kept for task.cls.php cron hook registration.
 	 *
-	 * @param bool $should_continue Continue processing multiple items.
+	 * @param bool $manual Admin-started run: skips the 300s in-flight check at the start.
 	 * @return mixed
 	 */
-	public static function cron_ccss( $should_continue = false ) {
-		return self::cron( $should_continue );
+	public static function cron_ccss( $manual = false ) {
+		return self::cron( $manual );
 	}
 
 	/**
@@ -125,7 +125,8 @@ class CSS extends Cloud_Queue_Svc {
 	 * @return string
 	 */
 	public function prepare_html_lazy() {
-		return '<style>' . implode( ',', $this->conf( self::O_OPTM_HTML_LAZY ) ) . '{content-visibility:auto;contain-intrinsic-size:1px 1000px;}</style>';
+		$selectors = str_ireplace( '</style', '<\\/style', implode( ',', $this->conf( self::O_OPTM_HTML_LAZY ) ) );
+		return '<style>' . $selectors . '{content-visibility:auto;contain-intrinsic-size:1px 1000px;}</style>';
 	}
 
 	/**
@@ -144,25 +145,26 @@ class CSS extends Cloud_Queue_Svc {
 		}
 
 		$error_tag = '';
-		if ( substr( $rules, 0, 2 ) === '/*' && substr( $rules, -2 ) === '*/' ) {
+		if ( ! File::css_has_rules( $rules ) ) {
 			Core::comment( 'QUIC.cloud CCSS bypassed due to generation error ❌' );
 			$error_tag = ' data-error="failed to generate"';
 		}
 
 		// Append default critical css
 		$rules .= $this->conf( self::O_OPTM_CCSS_CON );
+		$rules  = str_ireplace( '</style', '<\\/style', $rules );
 
 		return '<style id="litespeed-ccss"' . $error_tag . '>' . $rules . '</style>';
 	}
 
 	/**
-	 * Generate CCSS url tag.
+	 * Generate CCSS url tag. Public for FPO, which stores its CCSS under this key too.
 	 *
 	 * @since 4.0
 	 * @param string $request_url Current request URL.
 	 * @return string
 	 */
-	private function _gen_ccss_file_tag( $request_url ) {
+	public function gen_ccss_file_tag( $request_url ) {
 		if ( is_404() ) {
 			return '404';
 		}
@@ -203,7 +205,7 @@ class CSS extends Cloud_Queue_Svc {
 		$request_url = Utility::request_url();
 
 		$filepath_prefix = $this->_build_filepath_prefix( 'ccss' );
-		$url_tag         = $this->_gen_ccss_file_tag( $request_url );
+		$url_tag         = $this->gen_ccss_file_tag( $request_url );
 		$vary            = $this->cls( 'Vary' )->finalize_full_varies();
 		$filename        = $this->cls( 'Data' )->load_url_file( $url_tag, $vary, 'ccss' );
 		if ( $filename ) {
@@ -226,13 +228,8 @@ class CSS extends Cloud_Queue_Svc {
 		Core::comment( 'QUIC.cloud CCSS in queue' );
 		$this->_queue = $this->load_queue( 'ccss' );
 
-		if ( count( $this->_queue ) > $this->_max_queue_size() ) {
-			self::debug( 'Queue is full - ' . $this->_max_queue_size() );
-			return null;
-		}
-
-		$queue_k                  = ( strlen( $vary ) > 32 ? md5( $vary ) : $vary ) . ' ' . $url_tag;
-		$this->_queue[ $queue_k ] = [
+		$queue_k = ( strlen( $vary ) > 32 ? md5( $vary ) : $vary ) . ' ' . $url_tag;
+		$item    = [
 			'url'        => apply_filters( 'litespeed_ccss_url', $request_url ),
 			'user_agent' => substr( $ua, 0, 200 ),
 			'is_mobile'  => $this->_separate_mobile(),
@@ -241,6 +238,9 @@ class CSS extends Cloud_Queue_Svc {
 			'vary'       => $vary,
 			'url_tag'    => $url_tag,
 		]; // Current UA will be used to request
+		if ( ! $this->_enqueue( $queue_k, $item, $request_url ) ) {
+			return null;
+		}
 		$this->save_queue( 'ccss', $this->_queue );
 		self::debug( 'Added queue_ccss [url_tag] ' . $url_tag . ' [UA] ' . $ua . ' [vary] ' . $vary . ' [uid] ' . $uid );
 

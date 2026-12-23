@@ -129,13 +129,14 @@ function wpcode_find_location_label( $location_slug ) {
  * @param string     $description Field description (optional).
  * @param string|int $value Field value (optional).
  * @param string     $label Field label (optional).
+ * @param bool       $disabled Render the toggle locked; a disabled checkbox is not posted (optional).
  *
  * @return string
  */
-function wpcode_get_checkbox_toggle( $checked, $name, $description = '', $value = '', $label = '' ) {
+function wpcode_get_checkbox_toggle( $checked, $name, $description = '', $value = '', $label = '', $disabled = false ) {
 	$markup = '<label class="wpcode-checkbox-toggle">';
 
-	$markup .= '<input type="checkbox" ' . checked( $checked, true, false ) . ' name="' . esc_attr( $name ) . '" id="' . esc_attr( $name ) . '" value="' . esc_attr( $value ) . '" />';
+	$markup .= '<input type="checkbox" ' . checked( $checked, true, false ) . disabled( $disabled, true, false ) . ' name="' . esc_attr( $name ) . '" id="' . esc_attr( $name ) . '" value="' . esc_attr( $value ) . '" />';
 	$markup .= '<span class="wpcode-checkbox-toggle-slider"></span>';
 	$markup .= '</label>';
 	if ( ! empty( $label ) ) {
@@ -354,6 +355,26 @@ function wpcode_testing_mode_enabled() {
 	}
 
 	return WPCode_Testing_Mode::get_instance()->testing_mode_enabled();
+}
+
+/**
+ * Save an existing snippet built from slashed values, as save() expects them.
+ *
+ * With testing mode on, the snippet is staged as slashed, like the snippet editor does, instead of
+ * through save(), which would stage the values as they come.
+ *
+ * @param WPCode_Snippet $snippet The snippet to save.
+ *
+ * @return int|false The snippet id, or false if saving failed.
+ */
+function wpcode_save_slashed_snippet( $snippet ) {
+	if ( wpcode_testing_mode_enabled() && $snippet->get_id() ) {
+		WPCode_Testing_Mode::get_instance()->update_snippet( $snippet, true );
+
+		return $snippet->get_id();
+	}
+
+	return $snippet->save();
 }
 
 /**
