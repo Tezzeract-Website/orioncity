@@ -81,6 +81,16 @@
 		}
 	}
 
+	&__language {
+		display:       inline-flex;
+		align-items:   center;
+		padding:       2px 8px;
+		border-radius: 20px;
+		font-size:     11px;
+		color:         $color-text-muted;
+		border:        1px solid $color-border;
+	}
+
 	&__external {
 		color:           #757575;
 		display:         inline-flex;
@@ -114,6 +124,12 @@
 		font-size: 11px;
 		font-weight: 400;
 		border: 1px solid #e0e0e0;
+
+		&--not-tracked {
+			color:        #50575e;
+			border-color: #c3c4c7;
+			background:   #f6f7f7;
+		}
 
 		&--active {
 			color:        #2e7d32;

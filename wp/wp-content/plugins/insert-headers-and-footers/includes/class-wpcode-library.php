@@ -380,7 +380,19 @@ class WPCode_Library {
 			return false;
 		}
 
-		return $this->create_snippet_from_data( $snippet_data );
+		return $this->create_snippet_from_data( $this->slash_api_snippet( $snippet_data ) );
+	}
+
+	/**
+	 * Slash a snippet from the API for WPCode_Snippet::save(), which unslashes the code, title, note and settings.
+	 * The public library serves them unslashed.
+	 *
+	 * @param array $snippet_data Snippet payload from the library API.
+	 *
+	 * @return array
+	 */
+	protected function slash_api_snippet( $snippet_data ) {
+		return wp_slash( $snippet_data );
 	}
 
 	/**
@@ -403,6 +415,10 @@ class WPCode_Library {
 		$snippet = wpcode_get_snippet( $snippet_data );
 
 		$snippet_id = $snippet->save();
+		if ( ! $snippet_id ) {
+			// A refused save (permissions, or a site that manages this type from files) creates nothing.
+			return false;
+		}
 
 		// Save the version information if available in the API response.
 		if ( ! empty( $snippet_data['version'] ) ) {
@@ -448,7 +464,7 @@ class WPCode_Library {
 			if ( empty( $snippet_data['library_id'] ) ) {
 				continue;
 			}
-			$snippet = $this->create_snippet_from_data( $snippet_data );
+			$snippet = $this->create_snippet_from_data( $this->slash_api_snippet( $snippet_data ) );
 			if ( $snippet ) {
 				$created[ (int) $snippet_data['library_id'] ] = $snippet;
 			}
@@ -969,8 +985,8 @@ class WPCode_Library {
 
 		// Update snippet.
 		$library_snippet['id'] = $snippet_id;
-		$snippet               = wpcode_get_snippet( $library_snippet );
-		$result                = $snippet->save();
+		$snippet               = wpcode_get_snippet( $this->slash_api_snippet( $library_snippet ) );
+		$result                = wpcode_save_slashed_snippet( $snippet );
 
 		if ( ! $result ) {
 			return false;

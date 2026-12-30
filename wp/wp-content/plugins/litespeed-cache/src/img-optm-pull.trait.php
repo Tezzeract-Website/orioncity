@@ -86,13 +86,36 @@ trait Img_Optm_Pull {
 			return false;
 		}
 
-		$src = ltrim( wp_normalize_path( $row->src ), '/' );
+		// Legacy rows of uploads-root thumbnails carry a leading `./`; only whole leading `./` segments are dropped, so the strict check below still rejects `../`, `./../` and inner dot segments.
+		$src = ltrim( self::normalize_src( $row->src ), '/' );
 		if ( '' === $src || preg_match( '#(^|/)\.{1,2}(/|$)#', $src ) ) {
 			return false;
 		}
 
 		$file = trailingslashit( $this->wp_upload_dir['basedir'] ) . $src;
 		return Img::local_file( apply_filters( 'litespeed_realpath', $file ) );
+	}
+
+	/**
+	 * Normalize an uploads-relative image src: normalize separators, then strip whole leading `./` segments.
+	 *
+	 * `../` and inner dot segments are left untouched so the caller's path checks still reject them.
+	 *
+	 * @since 7.9.2
+	 *
+	 * @param mixed $src Uploads-relative path.
+	 * @return string Normalized path, or an empty string for a non-string input.
+	 */
+	public static function normalize_src( $src ) {
+		if ( ! is_string( $src ) ) {
+			return '';
+		}
+
+		$src = wp_normalize_path( $src );
+		while ( 0 === strpos( $src, './' ) ) {
+			$src = substr( $src, 2 );
+		}
+		return $src;
 	}
 
 	/**
@@ -123,7 +146,13 @@ trait Img_Optm_Pull {
 	 * @return bool True if need to pull.
 	 */
 	public static function need_pull() {
-		$tag = (int) self::get_option( self::DB_NEED_PULL );
+		$tag = self::get_option( self::DB_NEED_PULL, null );
+		if ( null === $tag ) {
+			// Task::init() asks on every request and a missing option is not autoloaded, so store the default once; 0 means nothing to pull.
+			self::update_option( self::DB_NEED_PULL, 0 );
+			return false;
+		}
+		$tag = (int) $tag;
 		if ( ! $tag || self::STATUS_NOTIFIED !== $tag ) {
 			return false;
 		}
@@ -337,7 +366,23 @@ trait Img_Optm_Pull {
 
 		foreach ( $staged as $type => $file ) {
 			$target = 'ori' === $type ? $local_file : $local_file . '.' . $type;
-			$saved  = Img::publish( $file, $target, $root, 'ori' === $type && ! $rm_backup );
+			if ( 'ori' !== $type && file_exists( $target ) ) {
+				// Never replace an existing WebP/AVIF file. Same content is a copy an earlier pull published; anything else is not ours.
+				wp_delete_file( $file );
+				$handle = Img::open_regular( $target, $root );
+				$hash   = hash_init( 'md5' );
+				// A short read is a failure, not different content.
+				$saved = $handle && hash_update_stream( $hash, $handle ) === ( fstat( $handle )['size'] ?? -1 );
+				if ( $handle ) {
+					// phpcs:ignore WordPress.WP.AlternativeFunctions.file_system_operations_fclose
+					fclose( $handle );
+				}
+				if ( $saved && hash_final( $hash ) !== $server_info[ $type . '_md5' ] ) {
+					unset( $server_info[ $type ] );
+				}
+			} else {
+				$saved = Img::publish( $file, $target, $root, 'ori' === $type && ! $rm_backup );
+			}
 			unset( $staged[ $type ] );
 			if ( ! $saved ) {
 				$this->_delete_staged_images( $staged );

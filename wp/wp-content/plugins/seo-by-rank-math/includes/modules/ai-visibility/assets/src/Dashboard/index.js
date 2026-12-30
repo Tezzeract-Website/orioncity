@@ -7,7 +7,7 @@
 /**
  * External dependencies
  */
-import { get, toLower, isNil } from 'lodash'
+import { isNil } from 'lodash'
 
 /**
  * WordPress dependencies
@@ -21,23 +21,24 @@ import { trendingUp, store } from '@wordpress/icons'
  * Internal dependencies
  */
 import useDashboard from '../shared/hooks/useDashboard'
+import usePagination from '../shared/hooks/usePagination'
 import { getBrand } from '../shared/services/api/aiVisibilityApi'
 import { StatCard, EmptyState } from '../shared/components'
 import { ConfirmModal, AddBrandModal, UpgradePlanModal } from '../shared/Modals'
+import { useAccountContext, isPlanLimitError } from '../shared/context/AccountContext'
+import { trackEvent } from '../utils/tracking'
+import { getSiteLabel } from '../utils/siteLabel'
 import BrandsTableToolbar from './BrandsTableToolbar'
 import BrandsTable from './BrandsTable'
+import FreeCheckCard from './FreeCheckCard'
+import FreeTierNotice from './FreeTierNotice'
 import BrandDetail from '../BrandDetail'
 import { getActiveBrandId, navigateToBrand, navigateBackToDashboard } from '../utils/urlState'
 import './Dashboard.scss'
 
-// Plans not listed here are treated as unlimited.
-const BRAND_LIMITS = {
-	starter: 1,
-	creator: 10,
-	expert: 50,
-}
-
 const TOP_TIER_PLAN = 'expert' // no upgrade path — show limit-reached messaging
+
+const WEEK_MS = 7 * 24 * 60 * 60 * 1000
 
 /**
  * @param {Object|null} confirmBrand
@@ -67,11 +68,11 @@ const getConfirmMessage = ( confirmBrand, confirmAction ) => {
 /**
  * Resolve the display value for a summary StatCard.
  *
- * @param {Object}    options
- * @param {boolean}   options.loading   Whether the dashboard is still loading.
- * @param {boolean}   options.hasBrands Whether any brands are tracked.
- * @param {*}         options.raw       Raw summary value (may be null/undefined).
- * @param {Function} [options.format]   Optional formatter for a present value.
+ * @param {Object}   options
+ * @param {boolean}  options.loading   Whether the dashboard is still loading.
+ * @param {boolean}  options.hasBrands Whether any brands are tracked.
+ * @param {*}        options.raw       Raw summary value (may be null/undefined).
+ * @param {Function} [options.format]  Optional formatter for a present value.
  * @return {string|number|null} Placeholder, null (empty), 0 (missing) or formatted value.
  */
 const getStatValue = ( { loading, hasBrands, raw, format } ) => {
@@ -89,11 +90,16 @@ const getStatValue = ( { loading, hasBrands, raw, format } ) => {
 
 /**
  * @param {Object}   props
- * @param {Array}    [props.locales]        Locale options for the brand modals.
- * @param {Function} [props.onBrandCreated] Callback when a new brand is successfully created.
+ * @param {Array}    [props.locales]         Locale options for the brand modals.
+ * @param {Array}    [props.languages]       Output language options for the brand modals.
+ * @param {string}   [props.defaultLanguage] Default language for new brands (site language).
+ * @param {Object}   [props.platforms]       AI platform registry from PHP.
+ * @param {number}   [props.maxPlatforms]    Platforms selectable on the current plan.
+ * @param {Function} [props.onBrandCreated]  Callback when a new brand is successfully created.
+ * @param {Array}    [props.intervals]       Interval options for the brand modals.
  * @return {JSX.Element} Rendered component.
  */
-const Dashboard = ( { locales = [], onBrandCreated = () => {} } ) => {
+const Dashboard = ( { locales = [], languages = [], defaultLanguage = '', platforms = {}, maxPlatforms = 1, onBrandCreated = () => {}, intervals = [] } ) => {
 	const [ activeBrandId, setActiveBrandId ] = useState( getActiveBrandId )
 
 	useEffect( () => {
@@ -114,13 +120,13 @@ const Dashboard = ( { locales = [], onBrandCreated = () => {} } ) => {
 		handleEnableBrand,
 	} = useDashboard()
 
-	// Modal state
+	const { plan, capabilities, isFree, freeCheck, notices, can, openUpsell, markNotice } = useAccountContext()
+
 	const [ isAddModalOpen, setAddModalOpen ] = useState( false )
 	const [ editBrand, setEditBrand ] = useState( null )
 	const [ isSaving, setIsSaving ] = useState( false )
 	const [ saveError, setSaveError ] = useState( null )
 
-	// ConfirmModal state
 	const [ confirmBrand, setConfirmBrand ] = useState( null )
 	const [ confirmAction, setConfirmAction ] = useState( 'delete' )
 	const [ isProcessing, setIsProcessing ] = useState( false )
@@ -128,9 +134,12 @@ const Dashboard = ( { locales = [], onBrandCreated = () => {} } ) => {
 
 	const [ isUpgradeModalOpen, setUpgradeModalOpen ] = useState( false )
 
-	// Search: debounced 300 ms, proxy filters cached rows server-side.
+	// Search is debounced 300ms.
 	const [ searchQuery, setSearchQuery ] = useState( '' )
 	const isFirstSearchRender = useRef( true )
+
+	const { pagination, pageItems, total, pages, onPageChange, onPerPageChange, resetPage } =
+		usePagination( brands, { perPage: 10, syncUrl: true } )
 
 	useEffect( () => {
 		if ( isFirstSearchRender.current ) {
@@ -140,14 +149,19 @@ const Dashboard = ( { locales = [], onBrandCreated = () => {} } ) => {
 
 		const timer = setTimeout( () => {
 			handleSearch( searchQuery.trim() )
+			resetPage()
 		}, 300 )
 		return () => clearTimeout( timer )
-	}, [ searchQuery, handleSearch ] )
+	}, [ searchQuery, handleSearch, resetPage ] )
 
 	const hasActiveSearch = !! searchQuery.trim()
 	const isEmpty = ! loading && brands.length === 0 && ! hasActiveSearch
 
 	const openDisableConfirm = ( brand ) => {
+		if ( ! can( 'reanalyze' ) ) {
+			openUpsell( 'pause_tracking' )
+			return
+		}
 		setConfirmBrand( brand )
 		setConfirmAction( brand?.status === 'inactive' ? 'enable' : 'disable' )
 	}
@@ -168,17 +182,79 @@ const Dashboard = ( { locales = [], onBrandCreated = () => {} } ) => {
 		setSaveError( null )
 	}
 
-	const plan = toLower( get( window, 'rankMath.aiVisibility.plan', '' ) )
-	const brandLimit = get( BRAND_LIMITS, plan, null )
+	// The count also covers brands added since the page loaded.
+	const brandLimit = capabilities?.brands?.max ?? null
+	const isAtBrandLimit = ! can( 'create_brand' ) || ( null !== brandLimit && brands.length >= brandLimit )
 
 	const openAddBrand = () => {
-		if ( null !== brandLimit && brands.length >= brandLimit ) {
-			setUpgradeModalOpen( true )
+		if ( isAtBrandLimit ) {
+			if ( isFree ) {
+				openUpsell( 'add_brand' )
+			} else {
+				setUpgradeModalOpen( true )
+			}
 			return
 		}
 		setEditBrand( null )
 		setAddModalOpen( true )
 	}
+
+	const openEditBrand = async ( brand ) => {
+		if ( ! can( 'edit_brand' ) ) {
+			openUpsell( 'edit_brand' )
+			return
+		}
+		setEditBrand( brand )
+		setAddModalOpen( true )
+		try {
+			const result = await getBrand( brand.id )
+			if ( result?.brand ) {
+				setEditBrand( result.brand )
+			}
+		} catch {
+			// keep the partial brand already set
+		}
+	}
+
+	// The free check belongs to the account, brands to the site: only show the banners where the free brand is listed.
+	// A search can hide it, so keep the last unfiltered answer while one is active.
+	const freeBrand = freeCheck?.used ? brands.find( ( brand ) => brand.id === freeCheck.brand_uuid ) : undefined
+	const hasFreeBrandRef = useRef( false )
+	if ( ! loading && ! hasActiveSearch ) {
+		hasFreeBrandRef.current = !! freeBrand
+	}
+	const hasFreeBrand = !! freeBrand || hasFreeBrandRef.current
+	// Used, but not here: another site, a changed site URL, or a purged brand.
+	const isUsedElsewhere = isFree && !! freeCheck?.used && ! hasFreeBrand
+	const usedOnSite = getSiteLabel( freeCheck?.site_url )
+	const usedElsewhereText = usedOnSite
+		? sprintf(
+			/* translators: %s: site the free analysis was run on */
+			__( 'Your one-time free analysis was run on %s. To analyze this site, choose a Rank Math AI plan.', 'seo-by-rank-math' ),
+			usedOnSite
+		)
+		: __( 'Your one-time free analysis has already been used. To analyze this site, choose a Rank Math AI plan.', 'seo-by-rank-math' )
+
+	// Free-plan banners show until closed; "week" replaces "ready" after 7 days.
+	const completedAt = freeCheck?.completed_at ? Date.parse( freeCheck.completed_at ) : NaN
+	const isWeekDue = isFree && hasFreeBrand && ! isNaN( completedAt ) && Date.now() - completedAt >= WEEK_MS
+	const showWeekBanner = isWeekDue && ! notices.week
+	// last_analyzed covers a run that finished after /me loaded.
+	const hasResults = hasFreeBrand && (
+		'completed' === freeCheck.status || !! freeBrand?.last_analyzed
+	)
+
+	const weekTracked = useRef( false )
+
+	useEffect( () => {
+		if ( ! showWeekBanner || weekTracked.current ) {
+			return
+		}
+		weekTracked.current = true
+		trackEvent( 'free_limit_reached', { limit: 'ai_visibility_refresh', trigger: 'week_banner' } )
+	}, [ showWeekBanner ] )
+
+	const showReadyBanner = isFree && hasResults && ! isWeekDue && ! notices.ready
 
 	const handleSaveBrand = async ( data ) => {
 		setSaveError( null )
@@ -192,6 +268,11 @@ const Dashboard = ( { locales = [], onBrandCreated = () => {} } ) => {
 			}
 			closeAddModal()
 		} catch ( err ) {
+			if ( isFree && isPlanLimitError( err ) ) {
+				closeAddModal()
+				openUpsell( editBrand ? 'edit_brand' : 'add_brand' )
+				return
+			}
 			setSaveError( err?.message || __( 'Something went wrong. Please try again.', 'seo-by-rank-math' ) )
 		} finally {
 			setIsSaving( false )
@@ -212,6 +293,11 @@ const Dashboard = ( { locales = [], onBrandCreated = () => {} } ) => {
 			}
 			closeConfirm()
 		} catch ( err ) {
+			if ( isFree && isPlanLimitError( err ) ) {
+				closeConfirm()
+				openUpsell( 'pause_tracking' )
+				return
+			}
 			setActionError( err?.message ?? __( 'Action failed. Please try again.', 'seo-by-rank-math' ) )
 		} finally {
 			setIsProcessing( false )
@@ -234,6 +320,11 @@ const Dashboard = ( { locales = [], onBrandCreated = () => {} } ) => {
 				brandId={ activeBrandId }
 				onBack={ handleBackToDashboard }
 				locales={ locales }
+				languages={ languages }
+				defaultLanguage={ defaultLanguage }
+				intervals={ intervals }
+				platforms={ platforms }
+				maxPlatforms={ maxPlatforms }
 			/>
 		)
 	}
@@ -242,6 +333,22 @@ const Dashboard = ( { locales = [], onBrandCreated = () => {} } ) => {
 
 	return (
 		<div className={ ns }>
+
+			{ showWeekBanner && (
+				<FreeTierNotice
+					variant="week"
+					onSeePlans={ () => openUpsell( 'week_banner' ) }
+					onClose={ () => markNotice( 'week' ) }
+				/>
+			) }
+
+			{ showReadyBanner && (
+				<FreeTierNotice
+					variant="ready"
+					onSeePlans={ () => openUpsell( 'ready_banner' ) }
+					onClose={ () => markNotice( 'ready' ) }
+				/>
+			) }
 
 			{ error && (
 				<Notice status="error" isDismissible={ false }>
@@ -260,8 +367,8 @@ const Dashboard = ( { locales = [], onBrandCreated = () => {} } ) => {
 				<StatCard
 					className="rank-math-ai-visibility-stat-card--analyses"
 					icon={ trendingUp }
-					label={ __( 'Analyses in last 24h', 'seo-by-rank-math' ) }
-					value={ getStatValue( { loading, hasBrands: brands.length > 0, raw: summary?.analyses_last_24h } ) }
+					label={ __( 'Analyses in the last 7 days', 'seo-by-rank-math' ) }
+					value={ getStatValue( { loading, hasBrands: brands.length > 0, raw: summary?.analyses_last_7d } ) }
 					tooltip={ __( 'Total analysis runs completed in the past 24 hours.', 'seo-by-rank-math' ) }
 				/>
 				<StatCard
@@ -273,7 +380,23 @@ const Dashboard = ( { locales = [], onBrandCreated = () => {} } ) => {
 				/>
 			</div>
 
-			{ isEmpty && (
+			{ isEmpty && isFree && 'available' === freeCheck?.status && (
+				<FreeCheckCard onStart={ openAddBrand } />
+			) }
+
+			{ isEmpty && isUsedElsewhere && (
+				<div className={ `${ ns }__empty` }>
+					<EmptyState
+						icon={ store }
+						heading={ __( 'You\'ve used your free analysis', 'seo-by-rank-math' ) }
+						description={ usedElsewhereText }
+						ctaLabel={ __( 'See AI plans', 'seo-by-rank-math' ) }
+						onCta={ () => openUpsell( 'used_elsewhere' ) }
+					/>
+				</div>
+			) }
+
+			{ isEmpty && ! isUsedElsewhere && ! ( isFree && 'available' === freeCheck?.status ) && (
 				<div className={ `${ ns }__empty` }>
 					<EmptyState
 						icon={ store }
@@ -297,22 +420,15 @@ const Dashboard = ( { locales = [], onBrandCreated = () => {} } ) => {
 					/>
 
 					<BrandsTable
-						brands={ brands }
+						brands={ pageItems }
 						loading={ loading }
+						pagination={ { ...pagination, total, pages } }
+						isMuted={ isFree }
 						onView={ handleViewBrand }
-						onEdit={ async ( brand ) => {
-							setEditBrand( brand )
-							setAddModalOpen( true )
-							try {
-								const result = await getBrand( brand.id )
-								if ( result?.brand ) {
-									setEditBrand( result.brand )
-								}
-							} catch {
-								// keep the partial brand already set
-							}
-						} }
+						onEdit={ openEditBrand }
 						onDisable={ ( brand ) => openDisableConfirm( brand ) }
+						onPageChange={ onPageChange }
+						onPerPageChange={ onPerPageChange }
 					/>
 				</div>
 			) }
@@ -325,12 +441,17 @@ const Dashboard = ( { locales = [], onBrandCreated = () => {} } ) => {
 					isSaving={ isSaving }
 					apiError={ saveError }
 					locales={ locales }
+					languages={ languages }
+					defaultLanguage={ defaultLanguage }
+					intervals={ intervals }
+					platforms={ platforms }
+					maxPlatforms={ maxPlatforms }
 				/>
 			) }
 
 			{ isUpgradeModalOpen && (
 				<UpgradePlanModal
-					plan={ plan }
+					plan={ plan ?? '' }
 					isTopTier={ TOP_TIER_PLAN === plan }
 					onClose={ () => setUpgradeModalOpen( false ) }
 				/>

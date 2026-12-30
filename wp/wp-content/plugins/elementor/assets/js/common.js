@@ -493,6 +493,9 @@ var import_debug = /* @__PURE__ */ __toESM(require_debug());
 		})();
 	}
 	__name(_isNativeReflectConstruct$34, "_isNativeReflectConstruct");
+	var MAX_RETRIES = 3;
+	var RETRY_BASE_DELAY_MS = 1e3;
+	var RETRY_MAX_DELAY_MS = 3e4;
 	var _default$10 = /*#__PURE__*/ function(_elementorModules$Mod) {
 		function _default() {
 			var _this;
@@ -577,6 +580,7 @@ var import_debug = /* @__PURE__ */ __toESM(require_debug());
 						deferred = this.addRequest(request.action, {
 							data: request.data,
 							unique_id: request.unique_id,
+							retry: request.retry,
 							success: function success(data) {
 								return _this3.cache[cacheKey] = data;
 							},
@@ -615,8 +619,8 @@ var import_debug = /* @__PURE__ */ __toESM(require_debug());
 							if (this.getCacheKey(pendingRequest.options) === this.getCacheKey(options)) {
 								pendingRequest.options.deferred.done(function(data) {
 									return options.deferred.resolve(data);
-								}).fail(function(data) {
-									return options.deferred.reject(data);
+								}).fail(function(data, code) {
+									return options.deferred.reject(data, code);
 								});
 								return options.deferred;
 							}
@@ -636,6 +640,9 @@ var import_debug = /* @__PURE__ */ __toESM(require_debug());
 						requests = this.requests;
 						this.requests = {};
 					}
+					var canRetry = Object.values(requests).every(function(request) {
+						return request.options.retry;
+					});
 					Object.entries(requests).forEach(function(_ref) {
 						var _ref2 = _slicedToArray(_ref, 2);
 						var id = _ref2[0];
@@ -647,6 +654,7 @@ var import_debug = /* @__PURE__ */ __toESM(require_debug());
 					});
 					return this.send("ajax", {
 						data: { actions: JSON.stringify(actions) },
+						retry: canRetry,
 						success: function success(data) {
 							Object.entries(data.responses).forEach(function(_ref3) {
 								var _ref4 = _slicedToArray(_ref3, 2);
@@ -655,7 +663,7 @@ var import_debug = /* @__PURE__ */ __toESM(require_debug());
 								var options = requests[id].options;
 								if (options) {
 									if (response.success) options.deferred.resolve(response.data);
-									else if (!response.success) options.deferred.reject(response.data);
+									else if (!response.success) options.deferred.reject(response.data, response.code);
 								}
 							});
 						},
@@ -706,7 +714,98 @@ var import_debug = /* @__PURE__ */ __toESM(require_debug());
 			{
 				key: "send",
 				value: function send(action, options) {
-					return jQuery.ajax(this.prepareSend(action, options));
+					var ajaxParams = this.prepareSend(action, options);
+					var retryEnabled = true === ajaxParams.retry;
+					delete ajaxParams.retry;
+					var attempt = 0;
+					var aborted = false;
+					var settled = false;
+					var jqXhr = null;
+					var retryTimer = null;
+					var markTransportComplete = function markTransportComplete(xhrFacade, activeJqXhr) {
+						if (activeJqXhr) {
+							xhrFacade.readyState = activeJqXhr.readyState;
+							xhrFacade.status = activeJqXhr.status;
+							xhrFacade.statusText = activeJqXhr.statusText;
+						}
+						if (4 !== xhrFacade.readyState) xhrFacade.readyState = 4;
+					};
+					var deferred = jQuery.Deferred();
+					var originalSuccess = ajaxParams.success;
+					var originalError = ajaxParams.error;
+					var xhrFacade = Object.assign(deferred.promise(), {
+						readyState: 1,
+						status: 0,
+						statusText: ""
+					});
+					ajaxParams.success = function(response) {
+						markTransportComplete(xhrFacade, jqXhr);
+						jqXhr = null;
+						settled = true;
+						deferred.resolve(response);
+						if (originalSuccess) originalSuccess(response);
+					};
+					ajaxParams.error = function(errorJqXHR, textStatus, errorThrown) {
+						jqXhr = null;
+						if (aborted || "abort" === textStatus || !retryEnabled || 429 !== errorJqXHR.status || attempt >= MAX_RETRIES) {
+							markTransportComplete(xhrFacade, errorJqXHR);
+							settled = true;
+							deferred.reject(errorJqXHR, textStatus, errorThrown);
+							if (originalError) originalError(errorJqXHR, textStatus, errorThrown);
+							return;
+						}
+						attempt += 1;
+						xhrFacade.readyState = 1;
+						retryTimer = setTimeout(function() {
+							jqXhr = jQuery.ajax(ajaxParams);
+							if (jqXhr) {
+								xhrFacade.readyState = jqXhr.readyState;
+								xhrFacade.status = jqXhr.status;
+								xhrFacade.statusText = jqXhr.statusText;
+							}
+						}, Math.min(getRetryDelayMs(errorJqXHR), RETRY_MAX_DELAY_MS));
+					};
+					function getRetryDelayMs(failedRequest) {
+						var header = failedRequest.getResponseHeader && failedRequest.getResponseHeader("Retry-After");
+						if (header && /^\d+(\.\d+)?$/.test(header.trim())) return Math.max(0, Number(header) * 1e3);
+						if (header) {
+							var date = Date.parse(header);
+							if (!Number.isNaN(date)) return Math.max(0, date - Date.now());
+						}
+						return RETRY_BASE_DELAY_MS * Math.pow(2, attempt - 1) * (1 + Math.random() * .2);
+					}
+					jqXhr = jQuery.ajax(ajaxParams);
+					if (jqXhr) {
+						xhrFacade.readyState = jqXhr.readyState;
+						xhrFacade.status = jqXhr.status;
+						xhrFacade.statusText = jqXhr.statusText;
+					}
+					xhrFacade.abort = function() {
+						if (settled) return;
+						aborted = true;
+						clearTimeout(retryTimer);
+						if (jqXhr) jqXhr.abort("Request canceled");
+						else {
+							var syntheticJqXHR = {
+								status: 0,
+								statusText: "abort",
+								readyState: 0,
+								getResponseHeader: function getResponseHeader() {
+									return null;
+								},
+								getAllResponseHeaders: function getAllResponseHeaders() {
+									return "";
+								}
+							};
+							xhrFacade.readyState = 0;
+							xhrFacade.status = 0;
+							xhrFacade.statusText = "abort";
+							settled = true;
+							deferred.reject(syntheticJqXHR, "abort", "Request canceled");
+							if (originalError) originalError(syntheticJqXHR, "abort", "Request canceled");
+						}
+					};
+					return xhrFacade;
 				}
 			},
 			{
@@ -2345,6 +2444,7 @@ var import_module = /* @__PURE__ */ __toESM(require_module());
 		return e;
 	}
 	__name(_objectSpread$4, "_objectSpread");
+	var ADMIN_NAV_CLICK_EVENT = "elementor/admin/nav-click";
 	var EditorOneEventManager = /*#__PURE__*/ function() {
 		function EditorOneEventManager() {
 			_classCallCheck(this, EditorOneEventManager);
@@ -2829,6 +2929,9 @@ var import_module = /* @__PURE__ */ __toESM(require_module());
 						var _config$targetTypes14;
 						var _config$interactionRe16;
 						var _config$locations12;
+						var _window$crypto$random;
+						var _window$crypto;
+						var _window$crypto$random2;
 						var _config$names13;
 						var config = this.getConfig();
 						var payload = this.createBasePayload({
@@ -2840,7 +2943,15 @@ var import_module = /* @__PURE__ */ __toESM(require_module());
 							target_location: this.toLowerSnake(config === null || config === void 0 || (_config$locations12 = config.locations) === null || _config$locations12 === void 0 ? void 0 : _config$locations12.sidebar)
 						});
 						if (groupEventId) payload.location_l1 = groupEventId;
-						return this.dispatchEvent(config === null || config === void 0 || (_config$names13 = config.names) === null || _config$names13 === void 0 || (_config$names13 = _config$names13.editorOne) === null || _config$names13 === void 0 ? void 0 : _config$names13.sidebarMenuItemClicked, payload);
+						var navClickId = (_window$crypto$random = (_window$crypto = window.crypto) === null || _window$crypto === void 0 || (_window$crypto$random2 = _window$crypto.randomUUID) === null || _window$crypto$random2 === void 0 ? void 0 : _window$crypto$random2.call(_window$crypto)) !== null && _window$crypto$random !== void 0 ? _window$crypto$random : "".concat(Date.now(), "-").concat(Math.random().toString(36).slice(2));
+						payload.nav_click_id = navClickId;
+						var dispatched = this.dispatchEvent(config === null || config === void 0 || (_config$names13 = config.names) === null || _config$names13 === void 0 || (_config$names13 = _config$names13.editorOne) === null || _config$names13 === void 0 ? void 0 : _config$names13.sidebarMenuItemClicked, payload);
+						window.dispatchEvent(new CustomEvent(ADMIN_NAV_CLICK_EVENT, { detail: {
+							itemId: eventId,
+							rootItem: groupEventId,
+							navClickId
+						} }));
+						return dispatched;
 					} catch (error) {
 						return false;
 					}
@@ -5171,6 +5282,12 @@ var import_regenerator = /* @__PURE__ */ __toESM(require_regenerator());
 				importFailed: "design_system_import_failed",
 				export: "design_system_export",
 				opened: "design_system_opened"
+			},
+			default_styles: {
+				panelOpened: "default_styles_panel_opened",
+				tagSaved: "default_styles_tag_saved",
+				saveFailed: "default_styles_save_failed",
+				changesDiscarded: "default_styles_changes_discarded"
 			},
 			components: {
 				createClicked: "component_create_clicked",
@@ -23858,15 +23975,13 @@ var import_regenerator = /* @__PURE__ */ __toESM(require_regenerator());
 				value: function initializeMixpanel(onLoaded) {
 					var editorEventsConfig = elementorCommon.config.editor_events;
 					installEventsProxyFetch(editorEventsConfig === null || editorEventsConfig === void 0 ? void 0 : editorEventsConfig.proxy_api_host, editorEventsConfig === null || editorEventsConfig === void 0 ? void 0 : editorEventsConfig.proxy_lib_base_path, editorEventsConfig === null || editorEventsConfig === void 0 ? void 0 : editorEventsConfig.token);
-					if (mixpanelInstance && mixpanelInstance.isInitialized) onLoaded(mixpanelInstance);
+					if (mixpanelInstance && mixpanelInstance.isInitialized) onLoaded === null || onLoaded === void 0 || onLoaded(mixpanelInstance);
 					else {
 						var _elementorCommon$conf;
 						var _elementorCommon$conf2;
 						var _elementorCommon$conf3;
 						var _elementorCommon$conf4;
 						var _elementorCommon$conf5;
-						var _elementorCommon$conf6;
-						var _elementorCommon$conf7;
 						mixpanelInstance = mixpanel.init((_elementorCommon$conf = elementorCommon.config.editor_events) === null || _elementorCommon$conf === void 0 ? void 0 : _elementorCommon$conf.token, {
 							persistence: "localStorage",
 							persistence_name: "elementor-builder-editor",
@@ -23875,11 +23990,10 @@ var import_regenerator = /* @__PURE__ */ __toESM(require_regenerator());
 							flags: true,
 							api_host: (_elementorCommon$conf4 = elementorCommon.config.editor_events) === null || _elementorCommon$conf4 === void 0 ? void 0 : _elementorCommon$conf4.proxy_api_host,
 							lib_base_path: (_elementorCommon$conf5 = elementorCommon.config.editor_events) === null || _elementorCommon$conf5 === void 0 ? void 0 : _elementorCommon$conf5.proxy_lib_base_path,
-							loaded: onLoaded,
-							record_sessions_percent: (_elementorCommon$conf6 = (_elementorCommon$conf7 = elementorCommon.config.editor_events) === null || _elementorCommon$conf7 === void 0 ? void 0 : _elementorCommon$conf7.session_recording_percent) !== null && _elementorCommon$conf6 !== void 0 ? _elementorCommon$conf6 : 0,
-							record_idle_timeout_ms: 60 * 1e3,
-							record_min_ms: 5 * 1e3,
-							record_mask_text_selector: "",
+							loaded: function loaded(instance) {
+								mixpanelInstance = instance;
+								onLoaded === null || onLoaded === void 0 || onLoaded(instance);
+							},
 							remote_settings_mode: "strict"
 						}, "elementor-builder-editor");
 					}
@@ -23889,17 +24003,17 @@ var import_regenerator = /* @__PURE__ */ __toESM(require_regenerator());
 			{
 				key: "enableTracking",
 				value: function enableTracking() {
-					var _elementorCommon$conf8;
+					var _elementorCommon$conf6;
 					if (!this.isMixpanelReady()) return;
-					var userId = (_elementorCommon$conf8 = elementorCommon.config.editor_events) === null || _elementorCommon$conf8 === void 0 ? void 0 : _elementorCommon$conf8.user_id;
+					var userId = (_elementorCommon$conf6 = elementorCommon.config.editor_events) === null || _elementorCommon$conf6 === void 0 ? void 0 : _elementorCommon$conf6.user_id;
 					mixpanelInstance.register({ appType: "Editor" });
 					if (userId) {
-						var _elementorCommon$conf9;
+						var _elementorCommon$conf7;
 						mixpanelInstance.identify(userId);
 						mixpanelInstance.people.set_once({
 							$user_id: userId,
 							$last_login: (/* @__PURE__ */ new Date()).toISOString(),
-							$plan_type: ((_elementorCommon$conf9 = elementorCommon.config.library_connect) === null || _elementorCommon$conf9 === void 0 ? void 0 : _elementorCommon$conf9.plan_type) || TIERS.free
+							$plan_type: ((_elementorCommon$conf7 = elementorCommon.config.library_connect) === null || _elementorCommon$conf7 === void 0 ? void 0 : _elementorCommon$conf7.plan_type) || TIERS.free
 						});
 					}
 					this.trackingEnabled = true;
@@ -23912,6 +24026,8 @@ var import_regenerator = /* @__PURE__ */ __toESM(require_regenerator());
 					var options = arguments.length > 2 && arguments[2] !== void 0 ? arguments[2] : {};
 					if (!this.canSendEvents()) return;
 					try {
+						var _elementorCommon$conf8;
+						var _elementorCommon$conf9;
 						var _elementorCommon$conf0;
 						var _elementorCommon$conf1;
 						var _elementorCommon$conf10;
@@ -23919,25 +24035,23 @@ var import_regenerator = /* @__PURE__ */ __toESM(require_regenerator());
 						var _elementorCommon$conf12;
 						var _elementorCommon$conf13;
 						var _elementorCommon$conf14;
-						var _elementorCommon$conf15;
-						var _elementorCommon$conf16;
 						if (!this.trackingEnabled) this.enableTracking();
 						var eventData = _objectSpread({
-							user_id: ((_elementorCommon$conf0 = elementorCommon.config.editor_events) === null || _elementorCommon$conf0 === void 0 ? void 0 : _elementorCommon$conf0.user_id) || null,
-							user_roles: ((_elementorCommon$conf1 = elementorCommon.config.library_connect) === null || _elementorCommon$conf1 === void 0 ? void 0 : _elementorCommon$conf1.user_roles) || [],
-							subscription_id: ((_elementorCommon$conf10 = elementorCommon.config.editor_events) === null || _elementorCommon$conf10 === void 0 ? void 0 : _elementorCommon$conf10.subscription_id) || null,
-							user_tier: ((_elementorCommon$conf11 = elementorCommon.config.library_connect) === null || _elementorCommon$conf11 === void 0 ? void 0 : _elementorCommon$conf11.current_access_tier) || null,
-							url: (_elementorCommon$conf12 = elementorCommon.config.editor_events) === null || _elementorCommon$conf12 === void 0 ? void 0 : _elementorCommon$conf12.site_url,
-							wp_version: (_elementorCommon$conf13 = elementorCommon.config.editor_events) === null || _elementorCommon$conf13 === void 0 ? void 0 : _elementorCommon$conf13.wp_version,
-							client_id: (_elementorCommon$conf14 = elementorCommon.config.editor_events) === null || _elementorCommon$conf14 === void 0 ? void 0 : _elementorCommon$conf14.site_key,
-							app_version: (_elementorCommon$conf15 = elementorCommon.config.editor_events) === null || _elementorCommon$conf15 === void 0 ? void 0 : _elementorCommon$conf15.elementor_version,
-							site_language: (_elementorCommon$conf16 = elementorCommon.config.editor_events) === null || _elementorCommon$conf16 === void 0 ? void 0 : _elementorCommon$conf16.site_language,
+							user_id: ((_elementorCommon$conf8 = elementorCommon.config.editor_events) === null || _elementorCommon$conf8 === void 0 ? void 0 : _elementorCommon$conf8.user_id) || null,
+							user_roles: ((_elementorCommon$conf9 = elementorCommon.config.library_connect) === null || _elementorCommon$conf9 === void 0 ? void 0 : _elementorCommon$conf9.user_roles) || [],
+							subscription_id: ((_elementorCommon$conf0 = elementorCommon.config.editor_events) === null || _elementorCommon$conf0 === void 0 ? void 0 : _elementorCommon$conf0.subscription_id) || null,
+							user_tier: ((_elementorCommon$conf1 = elementorCommon.config.library_connect) === null || _elementorCommon$conf1 === void 0 ? void 0 : _elementorCommon$conf1.current_access_tier) || null,
+							url: (_elementorCommon$conf10 = elementorCommon.config.editor_events) === null || _elementorCommon$conf10 === void 0 ? void 0 : _elementorCommon$conf10.site_url,
+							wp_version: (_elementorCommon$conf11 = elementorCommon.config.editor_events) === null || _elementorCommon$conf11 === void 0 ? void 0 : _elementorCommon$conf11.wp_version,
+							client_id: (_elementorCommon$conf12 = elementorCommon.config.editor_events) === null || _elementorCommon$conf12 === void 0 ? void 0 : _elementorCommon$conf12.site_key,
+							app_version: (_elementorCommon$conf13 = elementorCommon.config.editor_events) === null || _elementorCommon$conf13 === void 0 ? void 0 : _elementorCommon$conf13.elementor_version,
+							site_language: (_elementorCommon$conf14 = elementorCommon.config.editor_events) === null || _elementorCommon$conf14 === void 0 ? void 0 : _elementorCommon$conf14.site_language,
 							experiments: this.availableExperiments
 						}, data);
 						mixpanelInstance.track(name, eventData, options);
 					} catch (error) {
-						var _elementorCommon$conf17;
-						if ((_elementorCommon$conf17 = elementorCommon.config.editor_events) !== null && _elementorCommon$conf17 !== void 0 && _elementorCommon$conf17.debug) console.error("Events Manager dispatch failed:", error);
+						var _elementorCommon$conf15;
+						if ((_elementorCommon$conf15 = elementorCommon.config.editor_events) !== null && _elementorCommon$conf15 !== void 0 && _elementorCommon$conf15.debug) console.error("Events Manager dispatch failed:", error);
 					}
 				}
 			},
@@ -23977,8 +24091,8 @@ var import_regenerator = /* @__PURE__ */ __toESM(require_regenerator());
 				value: function() {
 					var _getExperimentVariant = _asyncToGenerator(/*#__PURE__*/ import_regenerator.default.mark(function _callee2(experimentName) {
 						var defaultValue;
-						var _elementorCommon$conf18;
-						var _elementorCommon$conf19;
+						var _elementorCommon$conf16;
+						var _elementorCommon$conf17;
 						var isAbTestingEnabled;
 						var variant;
 						var _args2 = arguments;
@@ -23993,7 +24107,7 @@ var import_regenerator = /* @__PURE__ */ __toESM(require_regenerator());
 									}
 									return _context2.abrupt("return", defaultValue);
 								case 2:
-									isAbTestingEnabled = (_elementorCommon$conf18 = (_elementorCommon$conf19 = elementorCommon.config.editor_events) === null || _elementorCommon$conf19 === void 0 ? void 0 : _elementorCommon$conf19.flags_enabled) !== null && _elementorCommon$conf18 !== void 0 ? _elementorCommon$conf18 : false;
+									isAbTestingEnabled = (_elementorCommon$conf16 = (_elementorCommon$conf17 = elementorCommon.config.editor_events) === null || _elementorCommon$conf17 === void 0 ? void 0 : _elementorCommon$conf17.flags_enabled) !== null && _elementorCommon$conf16 !== void 0 ? _elementorCommon$conf16 : false;
 									if (isAbTestingEnabled) {
 										_context2.next = 3;
 										break;

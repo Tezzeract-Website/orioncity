@@ -2629,7 +2629,7 @@ react = __toESM(react);
 			});
 		}, [disabled]);
 		return /* @__PURE__ */ react.createElement(_elementor_editor_ui.SectionPopoverBody, null, /* @__PURE__ */ react.createElement(_elementor_editor_ui.PopoverHeader, {
-			title: (0, _wordpress_i18n.__)("Variables", "elementor"),
+			title: (0, _wordpress_i18n.sprintf)((0, _wordpress_i18n.__)("%s variables", "elementor"), (0, _elementor_utils.capitalize)(variableType)),
 			icon: /* @__PURE__ */ react.createElement(_elementor_icons.ColorFilterIcon, { fontSize: SIZE$2 }),
 			onClose: closePopover,
 			actions
@@ -3392,10 +3392,14 @@ react = __toESM(react);
 					vertical: "top",
 					horizontal: -10
 				},
-				slotProps: { colorIndicator: {
-					size: "inherit",
-					sx: { borderRadius: .5 }
-				} }
+				slotProps: {
+					colorIndicator: {
+						"aria-label": "Color indicator",
+						size: "inherit",
+						sx: { borderRadius: .5 }
+					},
+					colorBox: { slotProps: { formatSelection: { MenuProps: { disablePortal: true } } } }
+				}
 			} }
 		});
 	};

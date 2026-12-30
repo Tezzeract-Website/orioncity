@@ -43,6 +43,16 @@ function wpcode_update_snippet_status() {
 
 	$snippet = wpcode_get_snippet( $snippet_id );
 
+	// An id that is not a snippet loads without one, and saving it would create a blank snippet.
+	// A trashed snippet would leave the trash, so it gets the same error.
+	if ( ! $snippet->get_id() || 'trash' === get_post_status( $snippet->get_id() ) ) {
+		wp_send_json_error(
+			array(
+				'message' => __( 'The snippet could not be found. Please reload the page and try again.', 'insert-headers-and-footers' ),
+			)
+		);
+	}
+
 	if ( ! current_user_can( 'wpcode_activate_snippets', $snippet ) ) { //phpcs:ignore
 		wpcode()->error->add_error(
 			array(
@@ -97,6 +107,15 @@ function wpcode_filter_snippets_by_type() {
 	$snippet_type = isset( $_POST['snippet_type'] ) ? sanitize_text_field( wp_unslash( $_POST['snippet_type'] ) ) : '';
 	$location     = isset( $_POST['location'] ) ? sanitize_text_field( wp_unslash( $_POST['location'] ) ) : '';
 	$search_term  = isset( $_POST['s'] ) ? sanitize_text_field( wp_unslash( $_POST['s'] ) ) : '';
+	$view         = isset( $_POST['view'] ) ? sanitize_key( wp_unslash( $_POST['view'] ) ) : '';
+	$tag          = isset( $_POST['tag'] ) ? sanitize_text_field( wp_unslash( $_POST['tag'] ) ) : '';
+	$order_by     = isset( $_POST['orderby'] ) ? sanitize_key( wp_unslash( $_POST['orderby'] ) ) : '';
+	$order        = isset( $_POST['order'] ) ? sanitize_key( wp_unslash( $_POST['order'] ) ) : '';
+
+	// The table reads the view when it is created, so set it first.
+	if ( $view ) {
+		$_GET['view'] = $view;
+	}
 
 	$screen_id      = 'toplevel_page_wpcode';
 	$current_screen = convert_to_screen( $screen_id );
@@ -110,6 +129,14 @@ function wpcode_filter_snippets_by_type() {
 	$_GET['type']     = $snippet_type;
 	$_GET['location'] = $location;
 	$_GET['s']        = $search_term;
+	$_GET['tag']      = $tag;
+	// Only a sort from the URL; without one the table uses the user's saved sort.
+	if ( $order_by ) {
+		$_GET['orderby'] = $order_by;
+	}
+	if ( $order ) {
+		$_GET['order'] = $order;
+	}
 
 	$snippets_table->prepare_items();
 	$count = $snippets_table->get_total_items();
@@ -232,12 +259,13 @@ function wpcode_save_generated_snippet() {
 	$snippet_data = array(
 		// Translators: this an auto-generated title for when a snippet is saved from the generator.
 		'title'          => sprintf( __( 'Generated Snippet %s', 'insert-headers-and-footers' ), $generator->get_title() ),
-		'code'           => $snippet_code,
+		// The generator builds unslashed values and save() unslashes them.
+		'code'           => wp_slash( $snippet_code ),
 		'code_type'      => $generator->get_code_type(),
 		'tags'           => $generator->get_tags(),
 		'location'       => $generator->get_location(),
 		'generator'      => $generator->get_name(),
-		'generator_data' => $generator->get_generator_data(),
+		'generator_data' => wp_slash( $generator->get_generator_data() ),
 		'auto_insert'    => $generator->get_auto_insert(),
 	);
 
@@ -255,7 +283,15 @@ function wpcode_save_generated_snippet() {
 
 	$new_snippet = new WPCode_Snippet( $snippet_data );
 
-	$new_snippet_id = $new_snippet->save();
+	$new_snippet_id = wpcode_save_slashed_snippet( $new_snippet );
+	if ( ! $new_snippet_id ) {
+		$message = wpcode()->error->get_last_error_message();
+		wp_send_json_error(
+			array(
+				'message' => $message ? $message : __( 'The snippet could not be saved.', 'insert-headers-and-footers' ),
+			)
+		);
+	}
 
 	wp_send_json_success(
 		array(
@@ -545,15 +581,16 @@ function wpcode_save_preview_css() {
 		$source_code = wp_kses_post( $source_code );
 	}
 
+	// save() unslashes the code, so slash it to keep backslashes such as content:"\f101".
+	$css         = wp_slash( $css );
+	$source_code = wp_slash( $source_code );
+
 	// Get the snippet.
 	$snippet = wpcode_get_snippet( $snippet_id );
 
 	if ( ! $snippet || ! $snippet->get_id() ) {
 		wp_send_json_error( array( 'message' => __( 'Snippet not found.', 'insert-headers-and-footers' ) ) );
 	}
-
-	// Preserve existing "Compress Output" option explicitly without mutating the property to a false value.
-	$compress_enabled = get_post_meta( $snippet_id, '_wpcode_compress_output', true );
 
 	// For SCSS snippets, save the source code and compiled CSS.
 	if ( 'scss' === $code_type || 'scss' === $snippet->get_code_type() ) {
@@ -566,11 +603,8 @@ function wpcode_save_preview_css() {
 		$snippet->code = $css;
 	}
 
-	// Re-apply compress_output flag only if it was previously enabled.
-	if ( $compress_enabled ) {
-		$snippet->compress_output = true;
-	}
-	$result = $snippet->save();
+	// Testing Mode stages slashed values through this helper, so they are not slashed twice.
+	$result = wpcode_save_slashed_snippet( $snippet );
 
 	if ( ! $result ) {
 		wp_send_json_error( array( 'message' => __( 'Failed to save snippet.', 'insert-headers-and-footers' ) ) );

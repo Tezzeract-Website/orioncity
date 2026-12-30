@@ -1711,6 +1711,10 @@ var import_module = /* @__PURE__ */ __toESM(require_module());
 					component.iframe.className = "elementor-app-iframe";
 					component.iframe.style.display = "none";
 					component.iframe.addEventListener("load", function() {
+						var _component$iframe;
+						(_component$iframe = component.iframe) === null || _component$iframe === void 0 || (_component$iframe = _component$iframe.contentDocument) === null || _component$iframe === void 0 || _component$iframe.addEventListener("keydown", function(event) {
+							if ("Escape" === event.key) $e.run("app/close");
+						});
 						if (component.iframe) component.iframe.classList.add("elementor-app-iframe--visible");
 						if (component.backdrop) component.backdrop.classList.add("elementor-app-backdrop--visible");
 					});
@@ -1746,6 +1750,19 @@ var import_module = /* @__PURE__ */ __toESM(require_module());
 		return _createClass(Open, [{
 			key: "apply",
 			value: function apply(args) {
+				var _elementorCommon;
+				var allFeatures = (_elementorCommon = elementorCommon) === null || _elementorCommon === void 0 || (_elementorCommon = _elementorCommon.config) === null || _elementorCommon === void 0 ? void 0 : _elementorCommon.allExperimentalFeatures;
+				if (allFeatures && "theme_builder_v2" in allFeatures && !allFeatures.theme_builder_v2) {
+					var menuUrl = elementorAppConfig.menu_url;
+					if ("string" === typeof menuUrl && menuUrl) {
+						var _args$url;
+						var isSiteEditorUrl = ((_args$url = args.url) === null || _args$url === void 0 ? void 0 : _args$url.includes("page=elementor-app")) && args.url.includes("site-editor");
+						if (!args.url || isSiteEditorUrl) {
+							window.top.location.href = menuUrl;
+							return true;
+						}
+					}
+				}
 				$e.route("app", args);
 				return true;
 			}

@@ -2,6 +2,10 @@
 
 namespace Elementor\Modules\WpRest\Classes;
 
+use Elementor\Core\Utils\Link_Attributes_Filter;
+use Elementor\Modules\AtomicWidgets\PropTypes\Attributes_Prop_Type;
+use Elementor\Modules\AtomicWidgets\PropTypes\Link_Prop_Type;
+use Elementor\Modules\AtomicWidgets\PropTypes\Url_Prop_Type;
 use Elementor\Plugin;
 use Elementor\Utils;
 
@@ -19,6 +23,8 @@ class Elementor_Post_Meta {
 			$this->register_template_type_meta( $post_type );
 			$this->register_elementor_data_meta( $post_type );
 			$this->register_page_settings_meta( $post_type );
+
+			add_filter( "rest_pre_insert_{$post_type}", [ $this, 'set_stored_link_attributes_source' ], 10, 2 );
 
 			if ( Utils::has_pro() ) {
 				$this->register_conditions_meta( $post_type );
@@ -88,17 +94,102 @@ class Elementor_Post_Meta {
 		}
 
 		if ( ! is_string( $value ) ) {
-			return Utils::kses_post_deep( $value );
+			$value = $this->sanitize_stored_links( Utils::kses_post_deep( $value ) );
+
+			return is_array( $value ) ? Link_Attributes_Filter::filter_elements( $value ) : $value;
 		}
 
-		$elementor_data = json_decode( $value, true );
+		$elementor_data = $this->decode_elementor_data( $value );
 
-		if ( JSON_ERROR_NONE !== json_last_error() || empty( $elementor_data ) ) {
-			// Not valid Elementor JSON (or empty): treat the whole string as HTML to be safe.
+		if ( ! is_array( $elementor_data ) ) {
+			return '';
+		}
+
+		if ( empty( $elementor_data ) ) {
 			return wp_kses_post( $value );
 		}
 
-		return wp_json_encode( Utils::kses_post_deep( $elementor_data ) );
+		$elementor_data = Utils::kses_post_deep( $elementor_data );
+		$elementor_data = $this->sanitize_stored_links( $elementor_data );
+		$elementor_data = $this->sanitize_custom_attributes( $elementor_data );
+		$elementor_data = Link_Attributes_Filter::filter_elements( $elementor_data );
+
+		return wp_json_encode( $elementor_data );
+	}
+
+	private function decode_elementor_data( string $value ) {
+		$decoded = json_decode( $value, true );
+
+		if ( JSON_ERROR_NONE === json_last_error() ) {
+			return $decoded;
+		}
+
+		return json_decode( wp_kses_post( $value ), true );
+	}
+
+	public function set_stored_link_attributes_source( $prepared_post, $request ) {
+		$post_id = isset( $request['id'] ) ? (int) $request['id'] : 0;
+
+		Link_Attributes_Filter::set_stored_post_ids( [ $post_id ] );
+
+		return $prepared_post;
+	}
+
+	private function sanitize_stored_links( $data ) {
+		if ( ! is_array( $data ) ) {
+			return $data;
+		}
+
+		if ( Link_Prop_Type::get_key() === ( $data['$$type'] ?? null ) && isset( $data['value']['destination'] ) ) {
+			$data['value']['destination'] = $this->sanitize_link_destination( $data['value']['destination'] );
+		}
+
+		foreach ( $data as $key => $item ) {
+			if ( is_array( $item ) ) {
+				$data[ $key ] = $this->sanitize_stored_links( $item );
+			}
+		}
+
+		return $data;
+	}
+
+	private function sanitize_link_destination( $destination ) {
+		if ( is_string( $destination ) && ! is_numeric( $destination ) ) {
+			return esc_url_raw( $destination );
+		}
+
+		if ( Url_Prop_Type::get_key() === ( $destination['$$type'] ?? null ) && is_string( $destination['value'] ?? null ) ) {
+			return Url_Prop_Type::make()->sanitize( $destination );
+		}
+
+		return $destination;
+	}
+
+	private function sanitize_custom_attributes( array $elements ): array {
+		$attributes_key = Attributes_Prop_Type::get_key();
+		$attributes_prop_type = Attributes_Prop_Type::make();
+
+		foreach ( $elements as $index => $element ) {
+			if ( ! is_array( $element ) ) {
+				continue;
+			}
+
+			if ( isset( $element['settings'][ $attributes_key ] ) ) {
+				$attributes = $element['settings'][ $attributes_key ];
+
+				if ( $attributes_prop_type->validate( $attributes ) ) {
+					$elements[ $index ]['settings'][ $attributes_key ] = $attributes_prop_type->sanitize( $attributes );
+				} else {
+					unset( $elements[ $index ]['settings'][ $attributes_key ] );
+				}
+			}
+
+			if ( isset( $element['elements'] ) && is_array( $element['elements'] ) ) {
+				$elements[ $index ]['elements'] = $this->sanitize_custom_attributes( $element['elements'] );
+			}
+		}
+
+		return $elements;
 	}
 
 	private function register_page_settings_meta( string $post_type ): void {

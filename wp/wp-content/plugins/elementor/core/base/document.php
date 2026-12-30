@@ -8,6 +8,7 @@ use Elementor\Core\Files\CSS\Post as Post_CSS;
 use Elementor\Core\Settings\Page\Model as Page_Model;
 use Elementor\Core\Utils\Collection;
 use Elementor\Core\Utils\Exceptions;
+use Elementor\Core\Utils\Link_Attributes_Filter;
 use Elementor\Includes\Elements\Container;
 use Elementor\Plugin;
 use Elementor\Controls_Manager;
@@ -83,6 +84,8 @@ abstract class Document extends Controls_Stack {
 	 * @var bool
 	 */
 	private $is_saving = false;
+
+	private $suspended_core_revision_hooks = [];
 
 	private static $properties = [];
 
@@ -660,8 +663,8 @@ abstract class Document extends Controls_Stack {
 		if ( $this->is_editable_with_elementor() ) {
 			$actions['edit_with_elementor'] = sprintf(
 				'<a href="%1$s">%2$s</a>',
-				$this->get_edit_url(),
-				__( 'Edit with Elementor', 'elementor' )
+				esc_url( $this->get_edit_url() ),
+				esc_html__( 'Edit with Elementor', 'elementor' )
 			);
 		}
 
@@ -858,8 +861,12 @@ abstract class Document extends Controls_Stack {
 		}
 
 		if ( ! empty( $data['settings'] ) ) {
-			if ( isset( $data['settings']['post_status'] ) && self::STATUS_AUTOSAVE === $data['settings']['post_status'] ) {
-				if ( ! defined( 'DOING_AUTOSAVE' ) ) {
+			$is_autosave = isset( $data['settings']['post_status'] ) && self::STATUS_AUTOSAVE === $data['settings']['post_status'];
+
+			if ( $is_autosave ) {
+				$this->suspend_core_revisions();
+
+				if ( ! defined( 'DOING_AUTOSAVE' ) && $this->is_autosave_only_request() ) {
 					define( 'DOING_AUTOSAVE', true );
 				}
 			}
@@ -871,7 +878,13 @@ abstract class Document extends Controls_Stack {
 
 		// Don't check is_empty, because an empty array should be saved.
 		if ( isset( $data['elements'] ) && is_array( $data['elements'] ) ) {
+			Link_Attributes_Filter::set_stored_post_ids( [ $this->post->ID, $this->get_main_id() ] );
+
+			$data['elements'] = Link_Attributes_Filter::filter_elements( $data['elements'] );
+
 			$this->save_elements( $data['elements'] );
+
+			Link_Attributes_Filter::set_stored_post_ids( [] );
 		}
 
 		$this->save_template_type();
@@ -902,7 +915,33 @@ abstract class Document extends Controls_Stack {
 
 		$this->remove_handle_revisions_changed_filter();
 
+		$this->restore_core_revisions();
+
 		setlocale( LC_NUMERIC, $original_lc );
+
+		return true;
+	}
+
+	private function is_autosave_only_request() {
+		if ( ! wp_doing_ajax() || ! Plugin::$instance->common ) {
+			return false;
+		}
+
+		$ajax = Plugin::$instance->common->get_component( 'ajax' );
+		$requests = $ajax ? $ajax->get_requests() : [];
+
+		if ( empty( $requests ) ) {
+			return false;
+		}
+
+		foreach ( $requests as $request ) {
+			$is_save_action = isset( $request['action'] ) && 'save_builder' === $request['action'];
+			$is_autosave_status = isset( $request['data']['status'] ) && self::STATUS_AUTOSAVE === $request['data']['status'];
+
+			if ( ! $is_save_action || ! $is_autosave_status ) {
+				return false;
+			}
+		}
 
 		return true;
 	}
@@ -2090,6 +2129,33 @@ abstract class Document extends Controls_Stack {
 
 	private function remove_handle_revisions_changed_filter() {
 		remove_filter( 'wp_save_post_revision_post_has_changed', [ $this, 'handle_revisions_changed' ] );
+	}
+
+	private function get_core_revision_hooks() {
+		return [
+			[ 'post_updated', 'wp_save_post_revision', 10, 1 ],
+			[ 'wp_after_insert_post', 'wp_save_post_revision_on_insert', 9, 3 ],
+		];
+	}
+
+	private function suspend_core_revisions() {
+		foreach ( $this->get_core_revision_hooks() as $hook ) {
+			list( $hook_name, $callback, $priority ) = $hook;
+
+			if ( remove_action( $hook_name, $callback, $priority ) ) {
+				$this->suspended_core_revision_hooks[] = $hook;
+			}
+		}
+	}
+
+	private function restore_core_revisions() {
+		foreach ( $this->suspended_core_revision_hooks as $hook ) {
+			list( $hook_name, $callback, $priority, $accepted_args ) = $hook;
+
+			add_action( $hook_name, $callback, $priority, $accepted_args );
+		}
+
+		$this->suspended_core_revision_hooks = [];
 	}
 
 	private function get_runtime_elements_iteration_actions() {
